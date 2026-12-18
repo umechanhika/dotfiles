@@ -17,7 +17,7 @@ Android Studio の `File > Manage IDE Settings > Export Settings` で書き出�
 2. `File > Manage IDE Settings > Export Settings` で任意の場所へエクスポートし、zip を展開する。
 3. 下記「対象ファイル」の一覧だけをこのディレクトリへ上書きコピーする。
 4. `git diff` で意図した変更以外が混ざっていないか確認してからコミットする
-   （pre-commit-leak-check スキル経由で承認を取る）。
+   （pre-commit-leak-check スキルを通す）。
 
 ## 取り込み手順（このリポジトリの設定を Android Studio に反映するとき）
 
