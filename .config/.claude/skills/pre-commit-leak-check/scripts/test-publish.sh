@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# test-publish.sh — publish.sh の commit モードと merge モードを確かめる。
+# test-publish.sh — publish.sh の commit・pr・merge の各モードを確かめる。
 #
 # 使い方: bash test-publish.sh
 #
@@ -17,21 +17,47 @@ command -v jq >/dev/null || { echo "jq が必要です" >&2; exit 1; }
 
 # ---- 差し替え用の gh ----
 # $STUB_DIR に置いた JSON を返す。check-runs と status は呼ばれるたびに .1 .2 … と進み、最後の 1 つを繰り返す。
+# ログイン中のアカウントは $STUB_DIR/accounts（1 行 1 件）、有効なアカウントは $STUB_DIR/current に持つ。
+# $STUB_DIR/repo.<アカウント> があれば、そのアカウントから見たリポジトリとして返す。
 mkdir -p "$WORK/bin"
 cat > "$WORK/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
+current=""
+[ -f "$STUB_DIR/current" ] && current="$(cat "$STUB_DIR/current")"
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  [ -f "$STUB_DIR/accounts" ] || exit 1
+  while IFS= read -r acct; do
+    if [ "${3:-}" = "--active" ] && [ "$acct" != "$current" ]; then continue; fi
+    echo "  ✓ Logged in to github.com account $acct (keyring)"
+  done < "$STUB_DIR/accounts"
+  exit 0
+fi
+if [ "$1" = "auth" ] && [ "$2" = "switch" ] && [ "$3" = "--user" ]; then
+  grep -qx "$4" "$STUB_DIR/accounts" || exit 1
+  echo "$4" > "$STUB_DIR/current"
+  echo "SWITCH $4" >> "$STUB_DIR/calls"
+  exit 0
+fi
 [ "$1" = "api" ] || { echo "stub gh: 想定外の呼び出し: $*" >&2; exit 97; }
 shift
-method="GET"; path=""; query=""; fields=""
+method=""; path=""; query=""; fields=""
 while [ $# -gt 0 ]; do
   case "$1" in
     -X) method="$2"; shift 2 ;;
     -q) query="$2"; shift 2 ;;
     -f) fields="$fields $2"; shift 2 ;;
+    -F) case "$2" in
+          body=@*) cp "${2#body=@}" "$STUB_DIR/body"; fields="$fields body=@" ;;
+          *) fields="$fields $2" ;;
+        esac; shift 2 ;;
     *)  path="$1"; shift ;;
   esac
 done
+# 本物の gh と同じく、メソッドの指定が無ければ、項目があるとき POST、無いとき GET
+if [ -z "$method" ]; then
+  if [ -n "$fields" ]; then method="POST"; else method="GET"; fi
+fi
 echo "$method $path$fields" >> "$STUB_DIR/calls"
 
 next_in_sequence() {  # $1=名前。$STUB_DIR/<名前>.<n> を順に返す
@@ -43,7 +69,12 @@ next_in_sequence() {  # $1=名前。$STUB_DIR/<名前>.<n> を順に返す
 }
 
 case "$method $path" in
-  "GET repos/{owner}/{repo}")           file="$STUB_DIR/repo" ;;
+  "GET repos/{owner}/{repo}")
+    file="$STUB_DIR/repo"
+    [ -n "$current" ] && [ -f "$STUB_DIR/repo.$current" ] && file="$STUB_DIR/repo.$current" ;;
+  "POST repos/o/r/pulls")
+    if [ -f "$STUB_DIR/create-fails" ]; then echo "HTTP 422: Validation Failed" >&2; exit 1; fi
+    file="$STUB_DIR/created" ;;
   "GET repos/o/r/pulls")                file="$STUB_DIR/pulls" ;;
   "GET repos/o/r/commits/"*"/check-runs") file="$(next_in_sequence check-runs)" ;;
   "GET repos/o/r/commits/"*"/status")   file="$(next_in_sequence status)" ;;
@@ -70,6 +101,7 @@ new_repo() {  # 1 コミットだけある作業用リポジトリを作り、�
   git config user.email test@example.com
   git config user.name test
   git config commit.gpgsign false
+  git config push.negotiate false
   echo base > base.txt
   git add base.txt
   git commit -q -m base
@@ -80,11 +112,34 @@ new_stub() {  # 既定の応答: open な PR が 1 件、先頭は HEAD、ドラ
   STUB_DIR="$WORK/stub-$RANDOM$RANDOM"; export STUB_DIR
   mkdir -p "$STUB_DIR"
   : > "$STUB_DIR/calls"
-  echo '{"full_name":"o/r"}' > "$STUB_DIR/repo"
+  repo_json true > "$STUB_DIR/repo"
+  echo '{"html_url":"https://example.test/o/r/pull/8"}' > "$STUB_DIR/created"
   pulls "$SHA" false
   runs '[]'
   statuses '[]'
   echo '{"merged":true,"sha":"mergedsha"}' > "$STUB_DIR/merge"
+}
+repo_json() { echo "{\"full_name\":\"o/r\",\"default_branch\":\"main\",\"permissions\":{\"push\":$1}}"; }
+with_remote() {  # push 先になる空の remote を付け、main を置いてから作業ブランチに移る
+  git init -q --bare "$REPO.remote"
+  git remote add origin "$REPO.remote"
+  git push -q origin work:main
+  git checkout -q -b feature
+  echo change > change.txt
+  git add change.txt
+  git commit -q -m change
+}
+pr() {  # publish.sh --mode pr を回し、出力を OUT、終了コードを RC に入れる
+  set +e
+  OUT="$(printf 'PR の本文\n' | bash "$PUBLISH" --mode pr --title "題名" "$@" 2>&1)"
+  RC=$?
+  set -e
+}
+created()  { grep -q '^POST repos/o/r/pulls' "$STUB_DIR/calls"; }
+expect_pr() {  # $1=名前 $2=期待する終了コード $3=yes なら PR を作ったこと、no なら作っていないことを確かめる
+  local did=no
+  if created; then did=yes; fi
+  if [ "$RC" = "$2" ] && [ "$did" = "$3" ]; then ok "$1"; else ng "$1" "rc=$RC（期待 $2） 作成=$did（期待 $3） 出力: $OUT"; fi
 }
 pulls()    { echo "[{\"number\":7,\"head\":{\"sha\":\"$1\"},\"draft\":$2,\"html_url\":\"https://example.test/o/r/pull/7\"}]" > "$STUB_DIR/pulls"; }
 runs()     { local i=1; for r in "$@"; do echo "{\"total_count\":$(echo "$r" | jq length),\"check_runs\":$r}" > "$STUB_DIR/check-runs.$i"; i=$((i+1)); done; }
@@ -132,6 +187,68 @@ set +e
 OUT="$(bash "$PUBLISH" --mode commit --file a.txt --message x 2>&1)"; RC=$?
 set -e
 if [ "$RC" = 9 ]; then ok "commit: 変更が無ければ止まる"; else ng "commit: 変更が無ければ止まる" "rc=$RC"; fi
+
+# ---- pr モード ----
+new_repo; new_stub; with_remote; echo '[]' > "$STUB_DIR/pulls"
+pr
+expect_pr "pr: push して PR を作る" 0 yes
+if grep -q '^POST repos/o/r/pulls title=題名 head=feature base=main body=@$' "$STUB_DIR/calls" \
+   && [ "$(cat "$STUB_DIR/body")" = "PR の本文" ] && echo "$OUT" | grep -q '^PR_CREATED: https://example.test/o/r/pull/8$'; then
+  ok "pr: 題名・ブランチ・デフォルトブランチ・本文を渡し、作った PR の URL を返す"
+else
+  ng "pr: 題名・ブランチ・デフォルトブランチ・本文を渡し、作った PR の URL を返す" "$(cat "$STUB_DIR/calls") / $OUT"
+fi
+if [ "$(git -C "$REPO.remote" rev-parse feature)" = "$(git rev-parse HEAD)" ]; then
+  ok "pr: 先に push している"
+else
+  ng "pr: 先に push している"
+fi
+if grep -qi 'graphql\|repo view' "$STUB_DIR/calls"; then ng "pr: REST API だけを使う" "$(cat "$STUB_DIR/calls")"; else ok "pr: REST API だけを使う"; fi
+
+new_repo; new_stub; with_remote; echo '[]' > "$STUB_DIR/pulls"
+pr --base develop
+if grep -q 'base=develop' "$STUB_DIR/calls"; then ok "pr: base を指定できる"; else ng "pr: base を指定できる" "$(cat "$STUB_DIR/calls")"; fi
+
+new_repo; new_stub; with_remote
+pr
+expect_pr "pr: 既に open な PR があれば作らない" 0 no
+if echo "$OUT" | grep -q '^EXISTING_PR: https://example.test/o/r/pull/7$'; then ok "pr: 既にある PR の URL を返す"; else ng "pr: 既にある PR の URL を返す" "$OUT"; fi
+
+new_repo; new_stub; with_remote; rm "$STUB_DIR/repo"
+pr
+expect_pr "pr: GitHub のリポジトリとして解決できなければ作らない" 5 no
+
+new_repo; new_stub; with_remote; rm "$STUB_DIR/pulls"
+pr
+expect_pr "pr: 既存の PR を調べられなければ作らない" 5 no
+
+new_repo; new_stub; with_remote; echo '[]' > "$STUB_DIR/pulls"; git checkout -q -b main
+pr
+expect_pr "pr: ブランチが base と同じなら作らない" 5 no
+
+new_repo; new_stub; with_remote; echo '[]' > "$STUB_DIR/pulls"; touch "$STUB_DIR/create-fails"
+pr
+if [ "$RC" = 8 ]; then ok "pr: 作成を拒否されたら失敗として終わる"; else ng "pr: 作成を拒否されたら失敗として終わる" "rc=$RC $OUT"; fi
+
+# 有効なアカウントに権限が無く、別のログイン済みアカウントにあるとき
+new_repo; new_stub; with_remote; echo '[]' > "$STUB_DIR/pulls"
+printf 'reader\nwriter\n' > "$STUB_DIR/accounts"; echo reader > "$STUB_DIR/current"
+repo_json false > "$STUB_DIR/repo"; repo_json true > "$STUB_DIR/repo.writer"
+pr
+expect_pr "pr: 権限のある別アカウントに切り替えて作る" 0 yes
+if [ "$(cat "$STUB_DIR/current")" = "reader" ] && echo "$OUT" | grep -q '^PR_ACCOUNT: created=writer restored=reader$'; then
+  ok "pr: 作った後に元のアカウントへ戻す"
+else
+  ng "pr: 作った後に元のアカウントへ戻す" "current=$(cat "$STUB_DIR/current") $OUT"
+fi
+
+# どのアカウントにも権限が無いとき
+new_repo; new_stub; with_remote; echo '[]' > "$STUB_DIR/pulls"
+printf 'reader\nother\n' > "$STUB_DIR/accounts"; echo reader > "$STUB_DIR/current"
+repo_json false > "$STUB_DIR/repo"
+pr
+expect_pr "pr: どのアカウントにも権限が無ければ作らない" 6 no
+if [ "$(cat "$STUB_DIR/current")" = "reader" ]; then ok "pr: 作れなかったときも元のアカウントへ戻す"; else ng "pr: 作れなかったときも元のアカウントへ戻す" "current=$(cat "$STUB_DIR/current")"; fi
 
 # ---- merge モード ----
 new_repo; new_stub; runs "$run_ok"; statuses '[{"context":"mac","state":"success"}]'

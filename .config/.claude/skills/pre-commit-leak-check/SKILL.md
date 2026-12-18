@@ -239,7 +239,7 @@ PR タイトル案: <タイトル>
 - 選択肢 2 を推奨として示さない。
 - この変更で CI が 1 つも走らないとき（変えたファイルに反応する workflow が無い）は、`.github/workflows` の `on:` を読んで確かめたうえで、選択肢 2 の説明に「この変更では CI が走らないので、PR を作ってそのままマージする」と書く。確かめずに書かない。
 - **既に open な PR があるとき**: 選択肢 1 は出さない。選択肢 2 は「CI が通ったらマージする」として、出せる条件を満たすときだけ出す。1 も 2 も出せないなら、承認ゲートを開かずに push の結果だけ報告する。
-- 選択肢 1・2 は **PR を作成できる環境のときだけ提示する**。判定は `gh repo view --json nameWithOwner` が成功するか（gh が対象 remote を GitHub リポジトリとして解決できるか）で行う。**URL に `github.com` を含むかの文字列一致では判定しない**——`git@github-xxx:owner/repo.git` のような SSH ホストエイリアスを取りこぼすため。出せないときは「この remote では PR を作成できない」と一言添える。
+- 選択肢 1・2 は **PR を作成できる環境のときだけ提示する**。判定は `gh api 'repos/{owner}/{repo}' -q .full_name` が成功するか（gh が対象 remote を GitHub リポジトリとして解決できるか）で行う。`gh repo view` など GraphQL を使うコマンドでは判定しない——クラウドのセッションでは GraphQL が拒否され、作れるのに「作れない」と誤るため。**URL に `github.com` を含むかの文字列一致では判定しない**——`git@github-xxx:owner/repo.git` のような SSH ホストエイリアスを取りこぼすため。出せないときは「この remote では PR を作成できない」と一言添える。
 - 書き込み権限は publish.sh が確認・調整する（READ でも write 権限を持つ別アカウントへ自動で一時切替して作成しうる）ため、ここでは権限まで判定しない。
 
 ### STEP 6: PR 作成と、CI 通過後のマージ
@@ -263,7 +263,7 @@ PRBODY
 
 - `--base`・`--remote` は任意（省略時は自動検出。base はデフォルトブランチ、remote は 1 つなら自動 / 複数なら `origin`）。
 - 未 push のコミットがあれば先に push する。`--force` 系は行わない。
-- `gh repo view` で GitHub 解決可否を判定（URL 文字列一致では判定しない）。既存の open PR があれば新規作成せず URL を案内、`--draft` なし（ready for review）、`gh pr create --web` は使わない。作成成功後は PR URL をブラウザで開く。
+- `gh api` で GitHub 解決可否を判定（URL 文字列一致では判定しない）。GitHub とのやり取りは REST API だけを使うので、GraphQL を使えない環境（クラウドのセッション）でも作成できる。既存の open PR があれば新規作成せず URL を案内、`--draft` なし（ready for review）、`gh pr create --web` は使わない。作成成功後は PR URL をブラウザで開く。
 - 権限不足時のアカウント切替: 有効アカウントが READ でも、write 権限を持つ別のログイン済みアカウントへ**自動で一時切替**して作成し、作成後は必ず元の有効アカウントへ戻す（**ユーザー承認不要**、切替→作成→復帰はスクリプト内で単一シェルとしてアトミックに実行され、復帰は無条件）。どのアカウントにも write 権限が無いときのみ PR を断念し、Web リンクでの作成を案内する。
 - 未コミットの変更も一緒に PR に入れるときは `--mode commit-pr`（`--file` と `--message` を付ける）を使う。その差分は STEP 1〜3 を通しておく。
 
@@ -279,7 +279,6 @@ bash "${CLAUDE_SKILL_DIR}/scripts/publish.sh" --mode merge
 - マージの方式は既定で merge commit。リポジトリの決まりが squash / rebase なら `--merge-method` で指定する。
 - 待ち時間が長いときは、バックグラウンドで実行してよい。`--dry-run` を付けると、検査の判定まで行ってマージの直前で止まる。
 - ドラフトの PR、未コミットの変更が残っている状態、PR の先頭が HEAD と違う状態ではマージしない（終了コード 11）。
-- GitHub の REST API だけを使うので、GraphQL を使えない環境（クラウドのセッション）でも動く。
 
 ### STEP 7: 結果報告
 

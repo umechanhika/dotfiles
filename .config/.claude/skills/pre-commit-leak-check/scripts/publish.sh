@@ -11,7 +11,9 @@
 #              ※ 失敗した検査が 1 つでもあればマージしない。時間内に終わらなくてもマージしない。
 #              ※ 検査が 1 つも無いときは、--allow-no-checks が無ければマージしない。
 #              ※ --dry-run はマージの直前で止まる（検査の待ちと判定までは行う）。
-#              ※ GitHub の REST API だけを使う（gh api）。GraphQL を使えない環境でも動く。
+#
+# GitHub とのやり取りは、pr / commit-pr / merge のどれも REST API だけを使う（gh api）。
+# GraphQL を使えない環境（クラウドのセッション）でも動く。
 #
 # 使い方（commit-* モード — コミットと push（と PR 作成）を続けて行う）:
 #   publish.sh --mode commit-push --file <f1> [--file <f2> …] --message <msg> [--remote <r>]
@@ -345,20 +347,26 @@ else
   BODY_FILE="$BODY_TMP"
 fi
 
-# GitHub として解決でき、かつ gh 認証済みか（URL 文字列一致では判定しない）
-if ! gh repo view --json nameWithOwner >/dev/null 2>&1; then
-  echo "ERROR: この remote は GitHub として解決できないか gh が未認証です。PR は作成しません。" >&2
+# GitHub として解決でき、かつ gh 認証済みか（URL 文字列一致では判定しない）。
+# REST API だけを使う。GraphQL を使えない環境（クラウドのセッション）でも同じに動かすため。
+read_repo() {  # 標準出力に「owner/repo<TAB>デフォルトブランチ<TAB>push できるか(true/false)」
+  gh api 'repos/{owner}/{repo}' -q '[.full_name, .default_branch, (.permissions.push|tostring)] | @tsv'
+}
+if ! repo_info="$(read_repo 2>&1)"; then
+  echo "ERROR: この remote は GitHub として解決できないか gh が未認証です。PR は作成しません:" >&2
+  printf '%s\n' "$repo_info" >&2
   echo "push までは完了しています（上記 push 出力の Create PR URL から Web で作成してください）。" >&2
   exit 5
 fi
+IFS=$'\t' read -r slug default_branch can_push <<<"$repo_info"
+owner="${slug%%/*}"
+if [ -z "$slug" ] || [ -z "$default_branch" ]; then
+  echo "ERROR: リポジトリの情報を読めません: $repo_info" >&2; exit 5
+fi
 
-# base 決定（自動検出）
+# base 決定（指定が無ければデフォルトブランチ）
 if [ -z "$BASE" ]; then
-  BASE="$(gh repo view --json defaultBranchRef -q .defaultBranchRef.name 2>/dev/null || true)"
-  if [ -z "$BASE" ]; then
-    BASE="$(git symbolic-ref "refs/remotes/$REMOTE/HEAD" 2>/dev/null | sed "s#^refs/remotes/$REMOTE/##" || true)"
-  fi
-  [ -n "$BASE" ] || { echo "ERROR: base ブランチを自動検出できません。--base <name> を指定してください。" >&2; exit 5; }
+  BASE="$default_branch"
 fi
 
 if [ "$branch" = "$BASE" ]; then
@@ -366,7 +374,11 @@ if [ "$branch" = "$BASE" ]; then
 fi
 
 # 既存 open PR があれば新規作成しない
-existing="$(gh pr list --head "$branch" --state open --json url -q '.[0].url' 2>/dev/null || true)"
+if ! existing="$(gh api -X GET "repos/$slug/pulls" -f state=open -f head="$owner:$branch" -f per_page=100 \
+      -q '.[0].html_url // empty' 2>&1)"; then
+  echo "ERROR: 既存の PR を調べられません。PR は作成しません:" >&2
+  printf '%s\n' "$existing" >&2; exit 5
+fi
 if [ -n "$existing" ]; then
   echo "EXISTING_PR: $existing"
   open "$existing" 2>/dev/null || true
@@ -376,15 +388,11 @@ fi
 # ---- 権限確認（不足なら write 権限のあるアカウントへ一時切替。EXIT trap で無条件復帰）----
 ORIG="$(gh auth status --active 2>/dev/null | grep -i 'logged in' | grep -oE 'account [^ ]+' | awk '{print $2}' | head -1 || true)"
 
-has_write() { case "$1" in WRITE|ADMIN|MAINTAIN) return 0 ;; *) return 1 ;; esac; }
-
 create_pr() {  # 標準出力に PR URL を返す
-  gh pr create --base "$BASE" --head "$branch" --title "$TITLE" --body-file "$BODY_FILE"
+  gh api "repos/$slug/pulls" -f title="$TITLE" -f head="$branch" -f base="$BASE" -F body=@"$BODY_FILE" -q .html_url
 }
 
-perm="$(gh repo view --json viewerPermission -q .viewerPermission 2>/dev/null || true)"
-
-if has_write "$perm"; then
+if [ "$can_push" = "true" ]; then
   if ! PR_URL="$(create_pr)"; then
     echo "ERROR: PR 作成に失敗しました（リトライ・回避はしません）。" >&2; exit 8
   fi
@@ -394,11 +402,10 @@ if has_write "$perm"; then
 fi
 
 # 権限不足 → owner を優先しつつ、ログイン済みの他アカウントを試す
-owner="$(gh repo view --json owner -q .owner.login 2>/dev/null || true)"
 all_accts="$(gh auth status 2>/dev/null | grep -i 'logged in' | grep -oE 'account [^ ]+' | awk '{print $2}' || true)"
 # owner を先頭に並べ、ORIG を除外して候補リスト化
 candidates=""
-[ -n "$owner" ] && candidates="$owner"
+[ -n "$owner" ] && [ "$owner" != "$ORIG" ] && candidates="$owner"
 for a in $all_accts; do
   [ "$a" = "$ORIG" ] && continue
   [ "$a" = "$owner" ] && continue
@@ -409,8 +416,9 @@ for acct in $candidates; do
   [ -z "$acct" ] && continue
   gh auth switch --user "$acct" >/dev/null 2>&1 || continue
   SWITCHED=1
-  p="$(gh repo view --json viewerPermission -q .viewerPermission 2>/dev/null || true)"
-  if has_write "$p"; then
+  # そのアカウントからリポジトリが見えないときは、権限なしとして次の候補へ進む
+  p="$(read_repo 2>/dev/null | cut -f3 || true)"
+  if [ "$p" = "true" ]; then
     if ! PR_URL="$(create_pr)"; then
       echo "ERROR: PR 作成に失敗しました（account=$acct）。" >&2; exit 8
     fi
@@ -424,6 +432,6 @@ for acct in $candidates; do
 done
 
 # どのアカウントにも write 権限なし → 復帰は trap が行う。push までで停止。
-echo "ERROR: ログイン済みのどのアカウントにも '$owner/...' への write 権限がありません。" >&2
+echo "ERROR: ログイン済みのどのアカウントにも '$slug' への write 権限がありません。" >&2
 echo "PR は作成できません。上記 push 出力の Create PR URL から Web で作成してください。" >&2
 exit 6
